@@ -1,76 +1,79 @@
 using System.Diagnostics;
 using System.IO.Pipes;
-using System.Reflection;
+using ModelContextProtocol;
 using VsChromiumMcp.Shared;
 
 namespace VsChromiumMcp;
 
+/// <summary>Connects to the daemon, starting it when it is not running.</summary>
 internal static class DaemonBootstrap {
-    public static async Task<DaemonClient> EnsureRunningAsync(CancellationToken ct) {
-        // Fast path: try to connect.
-        try {
-            return await DaemonClient.ConnectAsync(TimeSpan.FromMilliseconds(500), ct);
-        } catch {
-            // Continue to spawn.
+    private const string DaemonName = "VsChromiumMcp.Daemon.exe";
+
+    private static readonly TimeSpan RunningTimeout = TimeSpan.FromMilliseconds(500);
+    private static readonly TimeSpan StartTimeout = TimeSpan.FromSeconds(30);
+
+    /// <exception cref="McpException">The daemon could not be started or reached.</exception>
+    public static async Task<NamedPipeClientStream> ConnectAsync(CancellationToken cancellationToken) {
+        if (await TryConnectAsync(RunningTimeout, cancellationToken) is { } running) {
+            return running;
         }
+        // A second daemon exits by itself, so it does no harm to start one while another is slow to answer.
+        Spawn(FindDaemon());
+        return await TryConnectAsync(StartTimeout, cancellationToken)
+            ?? throw new McpException(
+                $"the daemon did not answer within {StartTimeout.TotalSeconds} s of its start; see the logs in {Paths.LogsDir}"
+            );
+    }
 
-        var daemonExe = LocateDaemonExe()
-            ?? throw new FileNotFoundException("Could not find VsChromiumMcp.Daemon.exe. Run scripts/build.ps1 first.");
+    private static async Task<NamedPipeClientStream?> TryConnectAsync(TimeSpan timeout, CancellationToken cancellationToken) {
+        var pipe = new NamedPipeClientStream(".", Paths.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+        try {
+            await pipe.ConnectAsync(timeout, cancellationToken);
+            return pipe;
+        } catch (TimeoutException) {
+            await pipe.DisposeAsync();
+            return null;
+        } catch {
+            await pipe.DisposeAsync();
+            throw;
+        }
+    }
 
-        // Detached spawn so the daemon outlives this MCP process.
-        // Trick: `cmd /c start "" /b daemon.exe` returns immediately; the daemon is reparented.
-        var psi = new ProcessStartInfo("cmd.exe", $"/c start \"VsChromiumMcp.Daemon\" /b \"{daemonExe}\"") {
+    // "cmd /c start" returns at once and leaves the daemon without a parent, so it outlives this process.
+    private static void Spawn(string daemonPath) {
+        var startInfo = new ProcessStartInfo("cmd.exe", $"/c start \"VsChromiumMcp.Daemon\" /b \"{daemonPath}\"") {
             UseShellExecute = false,
             CreateNoWindow = true,
             WindowStyle = ProcessWindowStyle.Hidden,
-            WorkingDirectory = Path.GetDirectoryName(daemonExe)!,
+            WorkingDirectory = Path.GetDirectoryName(daemonPath),
         };
+        if (Paths.HomeOverride is { } home) {
+            // Absolute, since the daemon runs in another working folder.
+            startInfo.Environment[Paths.HomeVariable] = home;
+        }
         try {
-            using var p = Process.Start(psi);
-            // cmd.exe exits immediately after handing off; we don't wait on the daemon process itself.
+            using var process = Process.Start(startInfo);
         } catch (Exception ex) {
-            throw new InvalidOperationException($"Failed to spawn daemon at {daemonExe}", ex);
+            throw new McpException($"the daemon {daemonPath} could not be started: {ex.Message}", ex);
         }
-
-        // Poll for the pipe to appear.
-        var deadline = DateTime.UtcNow.AddSeconds(20);
-        Exception? lastError = null;
-        while (DateTime.UtcNow < deadline) {
-            ct.ThrowIfCancellationRequested();
-            try {
-                return await DaemonClient.ConnectAsync(TimeSpan.FromMilliseconds(500), ct);
-            } catch (Exception ex) {
-                lastError = ex;
-                await Task.Delay(250, ct);
-            }
-        }
-        throw new TimeoutException(
-            "Daemon failed to become ready within 20s. See logs at " + Paths.LogsDir +
-            (lastError != null ? $". Last error: {lastError.Message}" : ""));
     }
 
-    private static string? LocateDaemonExe() {
-        var binDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location)!;
-
-        // 1. Side-by-side with the MCP executable (preferred install layout).
-        var sideBySide = Path.Combine(binDir, "VsChromiumMcp.Daemon.exe");
-        if (File.Exists(sideBySide)) return sideBySide;
-
-        // 2. Dev layout: walk up to repo root, then look for the daemon's bin output.
-        var dir = new DirectoryInfo(binDir);
-        while (dir != null) {
-            if (File.Exists(Path.Combine(dir.FullName, "VsChromiumMcp.sln")) ||
-                File.Exists(Path.Combine(dir.FullName, "VsChromiumMcp.slnx"))) {
-                foreach (var cfg in new[] { "Release", "Debug" }) {
-                    var devPath = Path.Combine(
-                        dir.FullName, "src", "VsChromiumMcp.Daemon",
-                        "bin", cfg, "net8.0-windows", "VsChromiumMcp.Daemon.exe");
-                    if (File.Exists(devPath)) return devPath;
-                }
-                return null;
-            }
-            dir = dir.Parent;
+    // Beside this program when installed, else the build output of the repository.
+    private static string FindDaemon() {
+        var installed = Path.Combine(AppContext.BaseDirectory, DaemonName);
+        if (File.Exists(installed)) {
+            return installed;
         }
-        return null;
+        for (var folder = new DirectoryInfo(AppContext.BaseDirectory); folder is not null; folder = folder.Parent) {
+            if (File.Exists(Path.Combine(folder.FullName, "VsChromiumMcp.slnx"))) {
+                string[] built = [.. new[] { "Release", "Debug" }.Select(configuration => BuiltDaemon(folder.FullName, configuration))];
+                return built.FirstOrDefault(File.Exists) ?? throw new McpException($"{built[0]} does not exist; run scripts/build.ps1");
+            }
+        }
+        throw new McpException($"{installed} does not exist; run scripts/install.ps1");
+    }
+
+    private static string BuiltDaemon(string repository, string configuration) {
+        return Path.Combine(repository, @"src\VsChromiumMcp.Daemon\bin", configuration, "net10.0-windows", DaemonName);
     }
 }

@@ -2,3 +2,5 @@
 * text=auto eol=lf
 *.bat text eol=crlf
 *.cmd text eol=crlf
+# A patch has the line endings of the files it changes.
+*.patch -text

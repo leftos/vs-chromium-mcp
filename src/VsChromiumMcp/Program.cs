@@ -12,10 +12,9 @@ builder.Logging.AddConsole(o => {
 });
 builder.Logging.SetMinimumLevel(LogLevel.Information);
 
-builder.Services.AddSingleton<DaemonHandle>();
 builder.Services
     .AddMcpServer()
     .WithStdioServerTransport()
-    .WithTools<VsChromiumTools>();
+    .WithTools([typeof(VsChromiumTools)]);
 
 await builder.Build().RunAsync();

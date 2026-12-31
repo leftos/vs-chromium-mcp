@@ -7,6 +7,9 @@ internal static class Log {
     private static StreamWriter? _writer;
     private static string _logPath = "";
 
+    /// <summary>The file written to, or an empty text before <see cref="Init"/>.</summary>
+    public static string FilePath => _logPath;
+
     public static void Init(string componentTag) {
         Paths.EnsureCreated();
         _logPath = Path.Combine(Paths.LogsDir, $"daemon-{DateTime.Now:yyyyMMdd}.log");

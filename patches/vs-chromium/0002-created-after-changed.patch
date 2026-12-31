@@ -1,0 +1,30 @@
+A creation that follows a change or a deletion of the same path stays a creation.
+
+The watcher reads file names and file writes from separate watchers of the operating
+system, so the change of a new file can arrive before its creation. The two were merged
+into a change, which the tree builder ignores for a path it does not have and for a
+directory, so the new path never entered the index. The builder accepts a creation of a
+path it already has.
+
+diff --git a/src/Server/Files/DirectoryChangeWatcher.RunningState.cs b/src/Server/Files/DirectoryChangeWatcher.RunningState.cs
+index f15d93e..97a1482 100644
+--- a/src/Server/Files/DirectoryChangeWatcher.RunningState.cs
++++ b/src/Server/Files/DirectoryChangeWatcher.RunningState.cs
+@@ -328,7 +328,7 @@ namespace VsChromium.Core.Files {
+               case PathChangeKind.None:
+                 return current;
+               case PathChangeKind.Created:
+-                return PathChangeKind.Changed;
++                return next; // The path may be another file or directory now.
+               case PathChangeKind.Deleted:
+                 return current;
+               case PathChangeKind.Changed:
+@@ -341,7 +341,7 @@ namespace VsChromium.Core.Files {
+               case PathChangeKind.None:
+                 return current;
+               case PathChangeKind.Created:
+-                return PathChangeKind.Changed; // Weird case...
++                return next; // Names and writes have separate watchers, so their order is not fixed.
+               case PathChangeKind.Deleted:
+                 return next;
+               case PathChangeKind.Changed:

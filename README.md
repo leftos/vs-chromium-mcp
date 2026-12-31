@@ -1,27 +1,26 @@
 # vs-chromium-mcp
 
-A Model Context Protocol server that exposes Google's [vs-chromium](https://github.com/chromium/vs-chromium) indexed code search to Claude Code (and any other MCP client). Indexed full-text search returns matches in <100ms on 100k+ file trees.
+A Model Context Protocol server for Claude Code (and any other MCP client) on Windows. It gives them the indexed code search of Google's [vs-chromium](https://github.com/chromium/vs-chromium): text and file name search under a folder, in milliseconds.
+
+One project file can cover a whole tree of repos, such as a folder that holds all your checkouts and their worktrees. Each search names the folder it covers, and answers only with files under it.
 
 ## Architecture
 
 ```
-Claude Code   ─stdio─>   VsChromiumMcp.exe   ─named pipe─>   VsChromiumMcp.Daemon.exe   ─TCP/protobuf─>   VsChromium.Server.exe
+Claude Code  -stdio->  VsChromiumMcp.exe  -named pipe->  VsChromiumMcp.Daemon.exe  -JSON-RPC over stdio->  VsChromium.Server.exe
+ (per session)          (per session)                     (one per user, stays up)                          (stopped when idle)
 ```
 
-Three Windows-only processes:
-- **`VsChromiumMcp.exe`** — thin stdio MCP server spawned per Claude session. Forwards tool calls to the daemon.
-- **`VsChromiumMcp.Daemon.exe`** — persistent background process that owns the indexer state. Auto-spawned on first MCP call, survives Claude restarts via a global mutex.
-- **`VsChromium.Server.exe`** — the unmodified vs-chromium indexer. Spawned and managed by the daemon. Communicates over TCP loopback using protobuf-net.
-
-The MCP wraps vs-chromium **without forking it**. We just vendor it as a submodule and consume its already-typed protobuf messages by referencing its `Core.dll` directly from .NET 8.
+- **`VsChromiumMcp.exe`** is the MCP server of one session. It sends each tool call to the daemon over a pipe connection of its own.
+- **`VsChromiumMcp.Daemon.exe`** owns the indexer. The first tool call starts it, and it stays up when Claude restarts. It reads the matching lines of a text search from disk.
+- **`VsChromium.Server.exe`** is the vs-chromium indexer. The daemon starts it for a call and stops it after 30 minutes with no call. It keeps a cache of the index, so the next start is faster.
 
 ## Requirements
 
 - Windows 10 / 11
-- Visual Studio 2022+ with the **.NET desktop** and **C++ desktop** workloads
-- .NET SDK 8.0+
-- `nuget` CLI on PATH (e.g. `scoop install nuget`)
-- Claude Code CLI on PATH (for `scripts/install.ps1`)
+- .NET 10 SDK and git, to build
+- PowerShell 7 or newer, for the scripts
+- Claude Code CLI on PATH, for `scripts/install.ps1`
 
 ## Build
 
@@ -33,58 +32,131 @@ git submodule update --init
 pwsh scripts/build.ps1
 ```
 
-`build.ps1` is idempotent — it skips vendor work when the binaries are already present.
+`build.ps1` builds the indexer when it is out of date, then the solution.
 
 ## Install (register with Claude Code at user scope)
 
 ```powershell
 pwsh scripts/install.ps1
-claude mcp list   # should show "vs-chromium ... ✓ Connected"
+claude mcp list              # should show "vs-chromium ... Connected"
+pwsh scripts/install.ps1 -Force       # register again over an existing entry
+pwsh scripts/install.ps1 -Uninstall   # unregister and delete the installed copy
 ```
 
-`install.ps1` builds, copies the MCP server, the daemon and the vendor indexer into `%LOCALAPPDATA%\VsChromiumMcp\app`, and registers that copy. Claude never runs the server from the repo's `bin` folders, which builds overwrite and build-output cleaners delete. Re-run it after every change to take the change live; it stops a running daemon first.
+`install.ps1` builds and registers a copy in `%LOCALAPPDATA%\VsChromiumMcp\app`. Claude never runs the server from the repo's `bin` folders, which builds overwrite and build-output cleaners delete. Run it again after every change to take the change live.
+
+It first copies the new files beside the installed ones. Then it stops the programs running from the installed copy and swaps the folders by renaming them. A failure on the way leaves the installed copy and its registration as they were.
+
+## The project file
+
+A folder is indexed when it, or a folder above it, holds a `vs-chromium-project.txt`. The outermost such folder is the root. You write this file; the daemon never does.
+
+One file at the top of a tree covers every repo below it. A sample for such a tree:
+
+```
+# Not indexed at all.
+[SourceExplorer.ignore]
+.git/
+node_modules/
+bin/
+obj/
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+*.ppk
+id_rsa*
+id_ed25519*
+.credentials.json
+.dev.vars
+.npmrc
+.netrc
+.pypirc
+*.jks
+*.keystore
+appsettings.Local.json
+
+# Listed by name, but their text is not searched.
+[SearchableFiles.ignore]
+*.exe
+*.dll
+*.pdb
+*.png
+*.jpg
+
+# Whose text is searched.
+[SearchableFiles.include]
+*
+```
+
+Without a `[SearchableFiles.include]` section no file's text is searched.
+
+The daemon never lists or searches files with secrets names, which are the names in the sample from `.env` to `appsettings.Local.json`. Exclude them in the file as well, so the indexer does not load them.
 
 ## Tools exposed
 
 | Tool | Purpose |
 |------|---------|
-| `vs_chromium_ensure_indexed(path, wait, wait_timeout_seconds)` | Register a directory with the indexer. Drops a `vs-chromium-project.txt` if missing. Waits for scan and search-engine warmup. |
-| `vs_chromium_search_text(pattern, match_case, whole_word, regex, file_filter, max_results)` | Indexed full-text search. Returns file/line/column/snippet. |
-| `vs_chromium_search_files(pattern, match_case, regex, max_results)` | Filename search. |
-| `vs_chromium_list_indexed` | Show registered project roots. |
-| `vs_chromium_status` | Daemon uptime + indexer state. |
+| `vs_chromium_search_text(pattern, folder, file_filter, match_case, whole_word, regex, max_results)` | Searches the text of the indexed files under a folder, or in one file. Answers with each file's path, then `line:column: text`. |
+| `vs_chromium_search_files(pattern, folder, match_case, regex, max_results)` | Finds indexed files under a folder by name. Answers with one absolute path per line. |
+| `vs_chromium_ensure_indexed(path)` | Registers the root that covers a folder, and waits up to 30 s for its index. |
+| `vs_chromium_remove_indexed(path)` | Stops indexing a root. Deletes no files. |
+| `vs_chromium_status` | Shows whether the index is ready, when it was last updated, the roots and the log file. |
 
-The companion user-level Claude skill `/vs-chromium-index` automates per-repo setup (gitignore-aware `vs-chromium-project.txt` generation + first-time registration).
+`folder` is required: an absolute Windows path under a root. `file_filter` takes file name globs separated by `;`, with `-` in front to leave out, and no paths. A `regex` uses .NET syntax without backtracking.
+
+A search waits up to 30 s for the index to be ready, then tells the caller to use `rg`.
+
+The index lags behind the disk. A new, deleted or renamed file can take up to 30 s to reach it, so use `rg` for files written just now. The lines of a text search come from disk, so their numbers are right for the files it finds.
 
 ## State on disk
 
-- `%LOCALAPPDATA%\VsChromiumMcp\projects.json` — persisted list of indexed roots
-- `%LOCALAPPDATA%\VsChromiumMcp\daemon.pid` / `daemon.ready` — daemon liveness markers
-- `%LOCALAPPDATA%\VsChromiumMcp\logs\daemon-YYYYMMDD.log` — operational log
+All under `%LOCALAPPDATA%\VsChromiumMcp\`:
+
+- `projects.json`: the registered roots
+- `cache\`: the indexer's cache of the index
+- `logs\daemon-YYYYMMDD.log`: what the daemon and the indexer did, named for the day the daemon started
+- `daemon.pid`: the process id of the running daemon
+- `app\`: the installed copy
+
+Set `VSCHROMIUM_MCP_HOME` to another folder to keep all of this there, except the installed copy. Programs with that setting use a daemon of their own.
 
 ## Project layout
 
 ```
 src/
-  VsChromiumMcp.Shared/      .NET 8 class lib: pipe protocol types, paths
-  VsChromiumMcp.Daemon/      .NET 8 console: supervisor + named pipe server
-  VsChromiumMcp/             .NET 8 console: stdio MCP server (uses ModelContextProtocol SDK)
-  Prototype/                 Smoke test for the protobuf/TCP round-trip
+  VsChromiumMcp/             stdio MCP server (ModelContextProtocol SDK)
+  VsChromiumMcp.Daemon/      the daemon: named pipe server
+  VsChromiumMcp.Index/       owns the indexer and answers searches
+  VsChromiumMcp.Shared/      pipe protocol types, paths
+tests/
+  VsChromiumMcp.Tests/       the test project
+  Install.Tests.ps1          tests of install.ps1
+patches/
+  vs-chromium/               patches applied to a copy of the indexer's source
 vendor/
-  vs-chromium/               Submodule, pinned to v0.9.37
+  vs-chromium/               submodule, pinned to v0.10.1
 scripts/
-  build-vendor.ps1           Build Server.exe + Core.dll + Native.dll
-  build.ps1                  Build everything
-  install.ps1                Register with Claude Code
+  build-vendor.ps1           build the indexer into vendor-build/
+  build.ps1                  build everything
+  install.ps1                install and register with Claude Code
+```
+
+## Tests
+
+```powershell
+pwsh scripts/build.ps1
+dotnet test --project tests/VsChromiumMcp.Tests/VsChromiumMcp.Tests.csproj -c Release
+pwsh tests/Install.Tests.ps1
 ```
 
 ## Vendor build notes
 
-A small, idempotent in-place patch is applied to the submodule during `build-vendor.ps1`:
+The submodule stays unmodified. `build-vendor.ps1` exports its commit to `vendor-build/source`, applies the patches in `patches/vs-chromium` there, and publishes the server to `vendor-build/publish/win-x64`. It builds again when the commit or a patch changes, or the output is missing.
 
-- `vendor/vs-chromium/Build/Common.Build.settings`: default `TargetFrameworkVersion` retargeted from `v4.5` to `v4.7.1` (Microsoft no longer redistributes the 4.5 dev pack; 4.7.1 is the highest version that avoids the `System.Linq.Enumerable.ToHashSet` collision with vs-chromium's own extension).
-
-The C++ Native search engine builds with PlatformToolset `v143` (upstream's `v140` requires VS 2015 build tools that aren't installed by default on modern VS).
+The patches keep file changes from being lost. In the upstream server, a batch of changes that waits in its queue is replaced by the next batch, and a new file whose write is reported before its creation is never added. Check the patches again at each upgrade of vs-chromium.
 
 ## License
 

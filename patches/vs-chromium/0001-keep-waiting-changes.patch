@@ -1,0 +1,262 @@
+diff --git a/src/Server/FileSystem/FileSystemSnapshotManager.cs b/src/Server/FileSystem/FileSystemSnapshotManager.cs
+index f12837f..ad7437a 100644
+--- a/src/Server/FileSystem/FileSystemSnapshotManager.cs
++++ b/src/Server/FileSystem/FileSystemSnapshotManager.cs
+@@ -56,6 +56,9 @@ namespace VsChromium.Server.FileSystem {
+     private readonly ConcurrentBufferQueue<IList<PathChangeEntry>> _pathsChangedQueue =
+       new ConcurrentBufferQueue<IList<PathChangeEntry>>();
+ 
++    /// <summary>The created, deleted and renamed files not in <see cref="_currentSnapshot"/> yet.</summary>
++    private readonly PendingChanges<FullPathChanges> _pendingPathChanges = new PendingChanges<FullPathChanges>();
++
+     private readonly IFileRegistrationTracker _fileRegistrationTracker;
+     private readonly IIndexCache _indexCache;
+ 
+@@ -251,11 +254,10 @@ namespace VsChromium.Server.FileSystem {
+ 
+         if (!_isPaused) {
+           _longRunningFileSystemTaskQueue.Enqueue(ProjectListChangedTaskId, cancellationToken => {
+-            // Pass empty changes, as we don't know of any file system changes for
+-            // existing entries. For new entries, they don't exist in the snapshot,
+-            // so they will be read form disk
+-            var emptyChanges = new FullPathChanges(ArrayUtilities.EmptyList<PathChangeEntry>.Instance);
+-            RescanFileSystem(e.Projects, emptyChanges, cancellationToken);
++            // Existing entries need only the pending changes, whose own task may have been
++            // cancelled above. New entries don't exist in the snapshot, so they will be
++            // read from disk.
++            RescanFileSystem(e.Projects, false, cancellationToken);
+           });
+         }
+       });
+@@ -272,7 +274,7 @@ namespace VsChromium.Server.FileSystem {
+         // Note: Don't check for "paused" state, as we arrive here only for explicit
+         // refresh.
+         _longRunningFileSystemTaskQueue.Enqueue(FullRescanRequiredTaskId, cancellationToken => {
+-          RescanFileSystem(projects, null, cancellationToken);
++          RescanFileSystem(projects, true, cancellationToken);
+         });
+       });
+     }
+@@ -491,8 +493,12 @@ namespace VsChromium.Server.FileSystem {
+           return;
+ 
+         case FileSystemValidationResultKind.VariousFileChanges:
++          _pendingPathChanges.Add(validationResult.FileChanges);
+           _longRunningFileSystemTaskQueue.Enqueue(FilesChangedTaskId, cancellationToken => {
+-            RescanFileSystem(_registeredProjects, validationResult.FileChanges, cancellationToken);
++            // Another scan may have taken the changes in the meantime.
++            if (!_pendingPathChanges.IsEmpty) {
++              RescanFileSystem(_registeredProjects, false, cancellationToken);
++            }
+           });
+           return;
+ 
+@@ -506,6 +512,22 @@ namespace VsChromium.Server.FileSystem {
+       }
+     }
+ 
++    /// <summary>
++    /// Scans the pending changes, or everything, which covers them too. The changes are pending again when
++    /// the scan was cancelled or failed.
++    /// </summary>
++    private void RescanFileSystem(IList<IProject> projects, bool isFullScan, CancellationToken cancellationToken) {
++      var batches = _pendingPathChanges.TakeAll();
++      var oldSnapshot = _currentSnapshot;
++      try {
++        RescanFileSystem(projects, isFullScan ? null : FullPathChanges.Combine(batches), cancellationToken);
++      } finally {
++        if (ReferenceEquals(oldSnapshot, _currentSnapshot)) {
++          _pendingPathChanges.PutBack(batches);
++        }
++      }
++    }
++
+     private void RescanFileSystem(IList<IProject> projects, FullPathChanges pathChanges /* may be null */,
+       CancellationToken cancellationToken) {
+       _registeredProjects = projects;
+diff --git a/src/Server/FileSystem/FullPathChanges.cs b/src/Server/FileSystem/FullPathChanges.cs
+index 0462412..88d9804 100644
+--- a/src/Server/FileSystem/FullPathChanges.cs
++++ b/src/Server/FileSystem/FullPathChanges.cs
+@@ -27,6 +27,22 @@ namespace VsChromium.Server.FileSystem {
+       _pathSets = new Lazy<PathSets>(() => new PathSets(_entries, _createdDirectories.Value));
+     }
+ 
++    /// <summary>
++    /// Returns the changes of several batches, the oldest first, with one entry per path. The newest creation
++    /// or deletion of a path counts, as when the batches are applied one by one. A path created and deleted
++    /// again stays a deletion, since a scan of its directory may have found it in between.
++    /// </summary>
++    public static FullPathChanges Combine(IEnumerable<FullPathChanges> batches) {
++      var entries = new Dictionary<(FullPath, RelativePath), PathChangeEntry>();
++      foreach (var entry in batches.SelectMany(batch => batch.Entries)) {
++        var key = (entry.BasePath, entry.RelativePath);
++        if (entry.ChangeKind != PathChangeKind.Changed || !entries.ContainsKey(key)) {
++          entries[key] = entry;
++        }
++      }
++      return new FullPathChanges(entries.Values.ToList());
++    }
++
+     private static bool MaybeDirectoryCreation(PathChangeEntry entry) {
+       if (entry.ChangeKind == PathChangeKind.Created) {
+         return entry.PathKind == PathKind.Directory
+diff --git a/src/Server/Search/SearchEngine.cs b/src/Server/Search/SearchEngine.cs
+index 2f8b9cc..46ffd03 100644
+--- a/src/Server/Search/SearchEngine.cs
++++ b/src/Server/Search/SearchEngine.cs
+@@ -63,6 +63,16 @@ namespace VsChromium.Server.Search {
+ 
+     private long _currentFileSystemSnapshotVersion = -1;
+ 
++    /// <summary>
++    /// The file system snapshot of <see cref="_currentFileSystemSnapshotVersion"/>.
++    /// </summary>
++    private FileSystemSnapshot _currentFileSystemSnapshot;
++
++    /// <summary>
++    /// The edited files whose contents have not been read again yet.
++    /// </summary>
++    private readonly PendingChanges<FilesChangedEventArgs> _pendingFilesChanged = new PendingChanges<FilesChangedEventArgs>();
++
+     /// <summary>
+     /// <code>true</code> if and only if 
+     /// </summary>
+@@ -349,9 +359,14 @@ namespace VsChromium.Server.Search {
+     }
+ 
+     private void FileSystemSnapshotManagerOnFilesChanged(object sender, FilesChangedEventArgs filesChangedEventArgs) {
++      _pendingFilesChanged.Add(filesChangedEventArgs);
++      EnqueueUpdateFileContents();
++    }
++
++    private void EnqueueUpdateFileContents() {
+       _taskQueue.Enqueue(UpdateFileContentsTaskId, cancellationToken => {
+         using (new TaskQueueGuard(this)) {
+-          UpdateFileContentsLongTask(filesChangedEventArgs, cancellationToken);
++          UpdatePendingFileContents(cancellationToken);
+         }
+       });
+     }
+@@ -374,6 +389,11 @@ namespace VsChromium.Server.Search {
+         }
+       });
+ 
++      // The task of the edited files may have been cancelled to make room for this scan.
++      if (!_pendingFilesChanged.IsEmpty) {
++        EnqueueUpdateFileContents();
++      }
++
+       // Enqueue a GC at this point makes sense as there might be a lot of
+       // garbage to reclaim from previous file contents stored in native heap.
+       // By performin a full GC and waiting for finalizer, we ensure that (most)
+@@ -600,6 +620,43 @@ namespace VsChromium.Server.Search {
+       });
+     }
+ 
++    private void UpdatePendingFileContents(CancellationToken cancellationToken) {
++      Invariants.Assert(_inTaskQueueTask);
++
++      var batches = _pendingFilesChanged.TakeAll();
++      if (batches.Count == 0)
++        return;
++
++      var completed = false;
++      try {
++        UpdateFileContentsLongTask(CombineFilesChanged(batches), cancellationToken);
++        completed = _previousUpdateCompleted;
++      } finally {
++        if (!completed) {
++          _pendingFilesChanged.PutBack(batches);
++        }
++      }
++    }
++
++    /// <summary>
++    /// All the files of <paramref name="batches"/>, with the latest snapshot. That can be the one of the
++    /// index: an older one would take the files created since out of it.
++    /// </summary>
++    private FilesChangedEventArgs CombineFilesChanged(IList<FilesChangedEventArgs> batches) {
++      var files = new Dictionary<FullPath, ProjectFileName>();
++      foreach (var file in batches.SelectMany(x => x.ChangedFiles)) {
++        files[file.FileName.FullPath] = file;
++      }
++      var snapshots = batches.Select(x => x.FileSystemSnapshot);
++      if (_currentFileSystemSnapshot != null) {
++        snapshots = snapshots.Append(_currentFileSystemSnapshot);
++      }
++      return new FilesChangedEventArgs {
++        FileSystemSnapshot = snapshots.MaxBy(x => x.Version),
++        ChangedFiles = files.Values.ToList().AsReadOnly(),
++      };
++    }
++
+     private void UpdateFileContentsLongTask(FilesChangedEventArgs args, CancellationToken cancellationToken) {
+       Invariants.Assert(_inTaskQueueTask);
+ 
+@@ -635,6 +692,7 @@ namespace VsChromium.Server.Search {
+         },
+ 
+         OnError = (info, error) => {
++          _currentFileSystemSnapshot = fileSystemSnapshot;
+           _currentFileSystemSnapshotVersion = fileSystemSnapshot.Version;
+           _previousUpdateCompleted = false;
+           OnFilesLoading(info);
+@@ -762,6 +820,7 @@ namespace VsChromium.Server.Search {
+       // Note: Done here (indexing thread) rather than lazily by the first search.
+       databaseSnapshot.PrecomputeSearchData();
+       _currentFileDatabase = databaseSnapshot;
++      _currentFileSystemSnapshot = fileSystemSnapshot;
+       _currentFileSystemSnapshotVersion = fileSystemSnapshot.Version;
+       _previousUpdateCompleted = complete; // Success => we allow incremtal updates next time
+       _currentFileDatabaseComplete = complete;
+diff --git a/src/Server/Threads/PendingChanges.cs b/src/Server/Threads/PendingChanges.cs
+new file mode 100644
+index 0000000..13fef47
+--- /dev/null
++++ b/src/Server/Threads/PendingChanges.cs
+@@ -0,0 +1,44 @@
++using System.Collections.Generic;
++
++namespace VsChromium.Server.Threads {
++  /// <summary>
++  /// The batches of changes that a task of an <see cref="ITaskQueue"/> has yet to process. The queue keeps only
++  /// the last waiting task of a <see cref="TaskId"/>, so a batch held by the task itself would be lost with it.
++  /// Every batch is either here or with the running task, which puts it back when it does not finish.
++  /// This class is thread safe.
++  /// </summary>
++  public class PendingChanges<T> {
++    private readonly object _lock = new object();
++    private List<T> _batches = new List<T>();
++
++    public bool IsEmpty {
++      get {
++        lock (_lock) {
++          return _batches.Count == 0;
++        }
++      }
++    }
++
++    public void Add(T batch) {
++      lock (_lock) {
++        _batches.Add(batch);
++      }
++    }
++
++    /// <summary>Removes all the batches and returns them, the oldest first.</summary>
++    public IList<T> TakeAll() {
++      lock (_lock) {
++        var batches = _batches;
++        _batches = new List<T>();
++        return batches;
++      }
++    }
++
++    /// <summary>Returns the batches of a task that did not finish, in front of those added since.</summary>
++    public void PutBack(IList<T> batches) {
++      lock (_lock) {
++        _batches.InsertRange(0, batches);
++      }
++    }
++  }
++}

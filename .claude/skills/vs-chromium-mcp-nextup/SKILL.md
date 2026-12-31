@@ -19,12 +19,15 @@ linear: vs-chromium-mcp
 
 ## Gates
 
-- `dotnet build VsChromiumMcp.slnx -c Release`, through the user-level gate (`pwsh ~/.claude/tools/gate/gate.ps1 -Log .tmp/build.log -TimeoutSeconds 600 -Slot heavy -- dotnet build VsChromiumMcp.slnx -c Release`), with no warnings.
-- No test project exists; until one does, a daemon or pipe change is checked with the manual smoke in `CLAUDE.md` (`src/Prototype/Program.cs`, then `pwsh scripts/install.ps1` and the tools exercised from a Claude session), which needs the user's session.
+Each runs through the gate wrapper, from the repo root, in this order, with no warnings:
+
+- `pwsh -NoProfile -File tools/gate.ps1 run --log .tmp/build.log --timeout 900 --slot heavy -- pwsh -NoProfile -File scripts/build.ps1`
+- `pwsh -NoProfile -File tools/gate.ps1 run --log .tmp/install-test.log --timeout 600 --slot light -- pwsh -NoProfile -File tests/Install.Tests.ps1`
+- `pwsh -NoProfile -File tools/gate.ps1 run --log .tmp/test.log --timeout 900 --slot heavy -- dotnet test --project tests/VsChromiumMcp.Tests/VsChromiumMcp.Tests.csproj -c Release`
 
 ## Traps
 
-- `vendor/vs-chromium` is a submodule pinned to v0.9.37 and is never committed from: `scripts/build-vendor.ps1` patches `Build/Common.Build.settings` in place, so the submodule shows as modified after a build.
+- `vendor/vs-chromium` is pinned to v0.10.1 and never edited or committed from: a server change is a patch in `patches/vs-chromium`, checked again at each upgrade.
 
 ## Landing
 

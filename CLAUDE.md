@@ -4,79 +4,87 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-An MCP server (Windows-only) that wraps Google's vs-chromium indexer and exposes its `<100ms` indexed full-text and filename search to MCP clients (Claude Code etc.). vs-chromium is vendored as a git submodule at `vendor/vs-chromium` (pinned to v0.9.37) and consumed **unmodified** by referencing its `VsChromium.Core.dll` from .NET 8 — we do not fork it.
+An MCP server (Windows-only) that wraps Google's vs-chromium indexer and gives MCP clients (Claude Code etc.) its indexed text and file name search. vs-chromium is a git submodule at `vendor/vs-chromium`, pinned to v0.10.1 and **never modified**. The build patches an exported copy of it.
 
 ## Build / install / run
 
-All scripts require PowerShell 7+ (`pwsh`), are idempotent, and live in `scripts/`.
+All scripts need PowerShell 7+ (`pwsh`), can be run again safely, and live in `scripts/`. The build needs only the .NET 10 SDK and git.
 
 ```powershell
 git submodule update --init        # one-time after clone
-pwsh scripts/build.ps1             # build vendor + MCP solution (skips vendor if already built)
-pwsh scripts/install.ps1           # build, copy into %LOCALAPPDATA%\VsChromiumMcp\app, register that copy at user scope
+pwsh scripts/build.ps1             # build the indexer when out of date, then the solution
+pwsh scripts/install.ps1           # build, swap into %LOCALAPPDATA%\VsChromiumMcp\app, register that copy at user scope
 pwsh scripts/install.ps1 -Uninstall
 ```
 
 Claude runs the installed copy, never the repo's `bin` output (a daily clean of build folders on D:\ deletes it). A change goes live only after `install.ps1` runs again.
 
-To force a vendor rebuild, delete `vendor/vs-chromium/Binaries/Release/VsChromium.Native.dll` and rerun `build.ps1`. `build-vendor.ps1` requires `nuget.exe` and `vswhere.exe` on PATH, plus VS 2022 with .NET-desktop + C++-desktop workloads.
+`scripts/build-vendor.ps1` alone always rebuilds the indexer. With `-OnlyWhenStale`, as `build.ps1` calls it, it rebuilds when the submodule's commit or a patch differs from what is recorded beside the output, or the output is missing.
 
-Direct dotnet workflow during dev:
+Tests run after `scripts/build.ps1`, since they start the built programs and the patched server:
 
 ```powershell
-dotnet build VsChromiumMcp.slnx -c Release
-# Solution uses .slnx (XML), not .sln. DaemonBootstrap and Daemon's Program both look for either at the repo root.
+dotnet test --project tests/VsChromiumMcp.Tests/VsChromiumMcp.Tests.csproj -c Release
+pwsh tests/Install.Tests.ps1       # the copy, stop and swap steps of install.ps1
 ```
 
-There is **no test suite** (an open Linear issue in team VSCM). When changing daemon or pipe behavior, the manual smoke test is `src/Prototype/Program.cs` for the raw protobuf round-trip, plus `claude mcp list` followed by exercising the tools from a Claude session.
+The solution is `VsChromiumMcp.slnx` (XML), not `.sln`. A daemon or client run from the repo's output finds the daemon and the indexer by looking for that file above itself.
+
+`VSCHROMIUM_MCP_HOME` moves the daemon's state to another folder, with a pipe and a daemon of its own. Use it to try a build beside the installed one.
 
 ## Architecture
 
-Three Windows-only processes, in order of lifetime:
-
 ```
-Claude Code  ─stdio─>  VsChromiumMcp.exe  ─named pipe─>  VsChromiumMcp.Daemon.exe  ─TCP/protobuf─>  VsChromium.Server.exe
-   (per-session)         (per-session)                    (persistent, user-mode)                   (managed by daemon)
+Claude Code  -stdio->  VsChromiumMcp.exe  -named pipe->  VsChromiumMcp.Daemon.exe  -JSON-RPC over stdio->  VsChromium.Server.exe
+ (per session)          (per session)                     (one per user, stays up)                          (child, stopped when idle)
 ```
 
-- **`src/VsChromiumMcp/`** — stdio MCP server (ModelContextProtocol 1.0.0). Spawned per Claude session. `Tools.cs` declares the five MCP tools; `DaemonHandle` is a session-scoped lazy singleton that on first call invokes `DaemonBootstrap.EnsureRunningAsync` (try-connect; if it fails, `cmd /c start /b` the daemon and poll for the pipe up to 20s).
-- **`src/VsChromiumMcp.Daemon/`** — persistent supervisor. `Program.cs` holds a `Global\VsChromiumMcp.Daemon.SingleInstance` mutex so only one ever runs. `VsChromiumServerHost` spawns `VsChromium.Server.exe`, accepts its TCP loopback connect-back, handles the protobuf hello handshake, and correlates requests/responses by `RequestId` over a background reader thread. `Operations` is the high-level orchestrator. `PipeServer` exposes a line-delimited JSON request/response on `\\.\pipe\VsChromiumMcp.Daemon`.
-- **`src/VsChromiumMcp.Shared/`** — DTOs for the named-pipe protocol (`PipeProtocol.cs`) and well-known paths (`Paths.cs`). Shared by MCP and daemon, no other deps.
-- **`src/Prototype/`** — standalone smoke test for the raw vs-chromium protobuf round-trip. Not referenced by anything else; kept for diagnostics.
+- **`src/VsChromiumMcp/`**: the stdio MCP server. `Tools.cs` declares the tools. `DaemonClient` makes one pipe connection per call. `DaemonBootstrap` connects, and starts the daemon with `cmd /c start /b` when none answers.
+- **`src/VsChromiumMcp.Daemon/`**: `Program.cs` holds a per-user mutex so only one runs. `PipeServer` reads one request and writes one answer per connection, and cancels a call whose client closed the pipe. `RequestHandler` routes the request.
+- **`src/VsChromiumMcp.Index/`**: `IndexHost` owns the indexer process. `IndexReadiness` is its Ready state, `JsonRpcConnection` its protocol, `IndexedRoots` and `RootRegistry` the roots, `SearchService` the searches.
+
+  It compiles the server's `Protocol/Generated/Protocol.g.cs` from the submodule by link, so no protocol type is written by hand.
+- **`src/VsChromiumMcp.Shared/`**: the pipe protocol (`PipeProtocol.cs`, `SearchRequests.cs`) and the paths and names (`Paths.cs`).
 
 ### Why this shape
 
-- **Unmodified upstream plus its `Core.dll` types**, rather than a fork that extracts the indexer: vs-chromium's IPC is documented protobuf, not opaque, so referencing `Core.dll` gives every message type for free. Maintaining a fork is more work than vendor-patching one line of MSBuild config.
-- **A persistent daemon**: an MCP server launched per Claude session over stdio would cold-index every time. The user chose warm indices over per-session simplicity.
-- **Named pipes between MCP and daemon**: stdio MCP processes are short-lived and per-session, and the daemon must be reachable by any later MCP instance. Named pipes are the Windows-native choice with no port conflicts.
+- **An unmodified submodule plus patches**, not a fork: the build stays one `dotnet publish`, and each change to upstream is a file to read.
+- **A daemon that stays up**: an MCP server is started for each session, and would index from nothing each time.
+- **Named pipes between MCP and daemon**: any later MCP process can reach the daemon, with no port to clash over.
+- **The daemon finds the lines**: the index only names the files of a text search. `LineSearch` reads them from disk, so line numbers are right when the index lags.
 
 ### Key cross-file flows
 
-**`vs_chromium_ensure_indexed` is a two-phase wait:**
+**One owner of the indexer.** `IndexHost` alone admits calls and starts, stops and talks to the server. A search is a *unit*: its requests run one at a time, in arrival order, and it is run again when files changed under it.
 
-1. Drop `vs-chromium-project.txt` if absent → send `RegisterFileRequest` pointing at it (vs-chromium discovers projects by walking up from any registered file).
-2. **Phase 1 (scan):** wait for the `FileSystemScanFinished` typed event (subscribed via `VsChromiumServerHost.TypedEventReceived` → `Operations.OnTypedEvent`), then `GetFileSystemTreeRequest` to confirm the project root appears in `resp.Tree.Projects`.
-3. **Phase 2 (search-engine warmup):** the search engine loads file contents asynchronously after the scan and emits no typed event we can hook. `WaitForSearchEngineReadyAsync` polls a cheap dummy `SearchCodeRequest` every 500 ms until `SearchedFileCount > 0`.
+**One Ready bit.** `IndexReadiness` turns it on and off from the server's notifications, read by one loop in order. A search waits for it on the state change, never by polling, and fails after 30 s with the reason. The server's "idle" status does not mean the index is current.
 
-This two-phase design is the reason `EnsureIndexedAsync` looks more complex than a single wait — if you only wait for the scan event, the very next `search_text` returns "0 hits in 0 of N files" and the user is confused.
+**Life of the indexer.** It starts on the first call with all roots. It stops after 30 minutes with no call, restarts when the roots change or Ready stays off for 2 minutes while a call waits, and counts as failed after repeated unasked exits.
 
-**Line/column numbering:** vs-chromium is 0-based. `Operations.SearchTextAsync` converts to 1-based (`ex.LineNumber + 1`, `ex.ColumnNumber + 1`) on the way out. Don't reintroduce 0-based output without checking every consumer.
+**Roots.** `projects.json` lists them. `vs_chromium_ensure_indexed` registers the outermost folder above the path that holds `vs-chromium-project.txt`, and the daemon never writes that file. A root covers many repos.
 
-**Snippet extraction:** `SearchCodeRequest` returns matches as `FilePositionSpan`s only; we then issue a follow-up `GetFileExtractsRequest` per file to materialize the snippet text. Trim long extracts on the way out.
+**Searches.** Every search names a required `folder` under a root and shows only files under it. Files with secrets names (`SecretNames.Patterns`) are dropped from every answer. A text search also leaves out a link that leads to one.
 
-**Daemon state on disk** (`%LOCALAPPDATA%\VsChromiumMcp\`):
-- `projects.json` — persisted registered roots (re-indexed at daemon startup by `Operations.ReindexKnownProjectsAsync`)
-- `daemon.pid`, `daemon.ready` — liveness markers (written by `Program.Main`)
-- `logs\daemon-YYYYMMDD.log`
+A new, deleted or renamed file can take up to 30 s to reach the index, and each answer says so.
+
+**Line and column numbers** are 1-based, and a match never crosses a line.
+
+**Daemon state on disk** (`%LOCALAPPDATA%\VsChromiumMcp\`, or `VSCHROMIUM_MCP_HOME`):
+- `projects.json`: the registered roots
+- `cache\`: the indexer's cache
+- `daemon.pid`: the running daemon
+- `logs\daemon-YYYYMMDD.log`: the daemon's log, with the indexer's standard error
 
 ## Critical constraints
 
-- **MCP stdout is protocol; logs go to stderr.** `src/VsChromiumMcp/Program.cs` sets `LogToStandardErrorThreshold = LogLevel.Trace`. Never `Console.WriteLine` from the MCP process — it'll corrupt the JSON-RPC stream.
-- **Both MCP and Daemon target `net8.0-windows`.** Named pipes, file-system specifics, and the vendor's `Core.dll` (NET Framework 4.7.1) only work on Windows. Don't switch to `net8.0`.
-- **`VsChromium.Core.dll` is .NET Framework 4.7.1**, referenced directly via `<Reference HintPath=...>` from the daemon csproj. This works because protobuf-net DTOs serialize identically across the runtime boundary. The retarget from upstream's `v4.5` → `v4.7.1` is applied as an idempotent in-place patch by `scripts/build-vendor.ps1` to `vendor/vs-chromium/Build/Common.Build.settings` — that's the one line of upstream we touch. Do not commit the patched file from `vendor/`; the script reapplies it.
-- **C++ Native uses PlatformToolset `v143`**, not upstream's `v140` (VS 2015 build tools are not installed by default on modern VS).
-- **`ensure_indexed` writes a `vs-chromium-project.txt` to the user's repo** if one doesn't exist. Treat that as part of the contract.
-- **Detached daemon spawn is `cmd /c start /b`** — known brittle (dies if the desktop session ends abnormally). An open Linear issue in team VSCM; if you change spawn semantics, update this line too.
+- **MCP stdout is protocol; logs go to stderr.** `src/VsChromiumMcp/Program.cs` sets `LogToStandardErrorThreshold = LogLevel.Trace`. Never `Console.WriteLine` from the MCP process: it corrupts the JSON-RPC stream.
+- **Every project targets `net10.0-windows`.** Don't switch to `net10.0`.
+- **Never edit or commit inside `vendor/vs-chromium`.** A change to the server is a patch in `patches/vs-chromium`.
+- **Both patches are needed**: without them the server loses file changes and searches miss files without saying so. Check them again at each upgrade.
+  - `0001-keep-waiting-changes.patch`: the server's queue keeps one waiting task per id, so a batch of file changes that waits is replaced by the next. The patch keeps them all; `LostChangesTests` covers it.
+  - `0002-created-after-changed.patch`: names and writes come from separate watchers, so a new file's "changed" can be read before its "created". The server merged the two into "changed" and never added the file; `ChangeOrderTests` covers it.
+- **Patch files keep their own line endings** (`.gitattributes`, `prek.toml`).
+- **Detached daemon spawn is `cmd /c start /b`**: known brittle (dies if the desktop session ends abnormally). An open Linear issue in team VSCM; if you change spawn semantics, update this line too.
 
 ## Plan workflow (project-specific)
 
@@ -85,6 +93,6 @@ The plan lives in Linear: every task is a Linear issue in team VSCM, grouped int
 ## Conventions specific to this repo
 
 - C# style follows global CLAUDE.md (file-scoped namespaces, `var`, braces always, `static` where possible).
-- `Log.Info` / `Log.Warn` / `Log.Error` (custom in `Daemon/Log.cs`) — not `Console`, not `ILogger`. The daemon has no DI container.
-- All daemon → vs-chromium calls go through `VsChromiumServerHost.SendAsync<TResponse>` so the request/response correlation and disconnect handling stay centralized. Don't bypass it.
-- The pipe wire format is line-delimited JSON (UTF-8, no BOM, `WriteLineAsync` + flush per message). Keep it that way; both sides assume one message per line.
+- The daemon logs with its own `Log` (`Daemon/Log.cs`), not `Console` or `ILogger`. The index library takes a log action. There is no DI container in either.
+- All calls to the indexer go through `IndexHost.RunUnitAsync` and the `IndexUnitClient` it hands over. Don't bypass it. A unit can run again, so it must have no side effect.
+- The pipe carries one JSON line each way per connection (UTF-8, no BOM, `PipeJson.Options`). Both sides assume one message per line.

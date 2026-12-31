@@ -1,104 +1,63 @@
-using System.Reflection;
+using System.Globalization;
+using VsChromiumMcp.Index;
 using VsChromiumMcp.Shared;
 
 namespace VsChromiumMcp.Daemon;
 
 internal static class Program {
-    private const string MutexName = @"Global\VsChromiumMcp.Daemon.SingleInstance";
+    private const string ServerName = "VsChromium.Server.exe";
 
-    public static async Task<int> Main(string[] args) {
-        Paths.EnsureCreated();
+    public static async Task<int> Main() {
         Log.Init("daemon");
-
-        string? serverExe = null;
-        foreach (var a in args) {
-            if (a.StartsWith("--server-exe=", StringComparison.OrdinalIgnoreCase))
-                serverExe = a.Substring("--server-exe=".Length).Trim('"');
-        }
-        serverExe ??= ResolveDefaultServerExe();
-
-        if (!File.Exists(serverExe)) {
-            Log.Error($"daemon: VsChromium.Server.exe not found at {serverExe}");
-            return 2;
-        }
-
-        using var mutex = new Mutex(initiallyOwned: false, MutexName, out _);
-        bool gotMutex;
-        try { gotMutex = mutex.WaitOne(TimeSpan.Zero, false); }
-        catch (AbandonedMutexException) { gotMutex = true; }
-        if (!gotMutex) {
-            Log.Info("daemon: another instance is running; exiting cleanly");
+        using var instance = TryBecomeOnlyInstance();
+        if (instance is null) {
+            Log.Info("daemon: another instance is running; exiting");
             return 0;
         }
+        using var shutdown = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) => {
+            e.Cancel = true;
+            shutdown.Cancel();
+        };
+        await File.WriteAllTextAsync(Paths.DaemonPidFile, Environment.ProcessId.ToString(CultureInfo.InvariantCulture));
 
+        var serverPath = FindServer();
+        var host = new IndexHost(() => ServerProcess.Start(serverPath, Paths.CacheDir, Log.Info), [], TimeProvider.System, Log.Info, Log.FilePath);
+        var roots = new IndexedRoots(new RootRegistry(Paths.AppDataRoot), host, Log.FilePath);
         try {
-            await File.WriteAllTextAsync(Paths.DaemonPidFile, Environment.ProcessId.ToString());
-        } catch (Exception ex) {
-            Log.Warn($"daemon: pidfile write failed: {ex.Message}");
-        }
-
-        using var shutdownCts = new CancellationTokenSource();
-        Console.CancelKeyPress += (_, e) => { e.Cancel = true; shutdownCts.Cancel(); };
-        AppDomain.CurrentDomain.ProcessExit += (_, _) => shutdownCts.Cancel();
-
-        using var serverHost = new VsChromiumServerHost(serverExe);
-        try {
-            await serverHost.StartAsync(shutdownCts.Token);
-        } catch (Exception ex) {
-            Log.Error(ex, "daemon: failed to start vs-chromium server");
-            return 3;
-        }
-
-        var registry = new ProjectRegistry();
-        registry.Load();
-
-        var ops = new Operations(serverHost, registry);
-        _ = Task.Run(async () => {
-            try { await ops.ReindexKnownProjectsAsync(shutdownCts.Token); }
-            catch (Exception ex) { Log.Error(ex, "daemon: reindex failed"); }
-        }, shutdownCts.Token);
-
-        try {
-            await File.WriteAllTextAsync(Paths.DaemonReadyFile, DateTime.UtcNow.ToString("O"));
-        } catch { /* ignore */ }
-
-        var pipeServer = new PipeServer(ops, shutdownCts.Token);
-        try {
-            await pipeServer.RunAsync();
-        } catch (Exception ex) {
-            Log.Error(ex, "daemon: pipe server crashed");
+            await new PipeServer(new RequestHandler(new SearchService(host, roots), roots), shutdown.Token).RunAsync();
         } finally {
             Log.Info("daemon: shutting down");
-            ops.Dispose();
-            try { File.Delete(Paths.DaemonPidFile); } catch { /* ignore */ }
-            try { File.Delete(Paths.DaemonReadyFile); } catch { /* ignore */ }
-            try { mutex.ReleaseMutex(); } catch { /* ignore */ }
+            await host.StopAsync();
+            File.Delete(Paths.DaemonPidFile);
         }
         return 0;
     }
 
-    private static string ResolveDefaultServerExe() {
-        // Prefer same install dir as the daemon binary.
-        var binDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location)!;
-        var candidate = Path.Combine(binDir, "VsChromium.Server.exe");
-        if (File.Exists(candidate)) return candidate;
-
-        // Fallback: the vendor build output.
-        var repoRoot = FindRepoRoot(binDir);
-        if (repoRoot != null) {
-            var vendor = Path.Combine(repoRoot, "vendor", "vs-chromium", "Binaries", "Release", "VsChromium.Server.exe");
-            if (File.Exists(vendor)) return vendor;
-        }
-        return candidate;
-    }
-
-    private static string? FindRepoRoot(string start) {
-        var dir = new DirectoryInfo(start);
-        while (dir != null) {
-            if (File.Exists(Path.Combine(dir.FullName, "VsChromiumMcp.sln")) ||
-                File.Exists(Path.Combine(dir.FullName, "VsChromiumMcp.slnx"))) return dir.FullName;
-            dir = dir.Parent;
+    // The mutex is never waited for or released: it exists as long as the process that created it.
+    private static Mutex? TryBecomeOnlyInstance() {
+        try {
+            var mutex = new Mutex(initiallyOwned: false, Paths.MutexName, out var isNew);
+            if (isNew) {
+                return mutex;
+            }
+            mutex.Dispose();
+        } catch (UnauthorizedAccessException ex) {
+            Log.Info($"daemon: the mutex belongs to an instance with other rights: {ex.Message}");
         }
         return null;
+    }
+
+    private static string FindServer() {
+        var installed = Path.Combine(AppContext.BaseDirectory, "server", ServerName);
+        if (File.Exists(installed)) {
+            return installed;
+        }
+        for (var folder = new DirectoryInfo(AppContext.BaseDirectory); folder is not null; folder = folder.Parent) {
+            if (File.Exists(Path.Combine(folder.FullName, "VsChromiumMcp.slnx"))) {
+                return Path.Combine(folder.FullName, @"vendor-build\publish\win-x64", ServerName);
+            }
+        }
+        return installed;
     }
 }

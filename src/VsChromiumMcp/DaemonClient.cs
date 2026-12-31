@@ -1,66 +1,29 @@
-using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
+using ModelContextProtocol;
 using VsChromiumMcp.Shared;
 
 namespace VsChromiumMcp;
 
-public sealed class DaemonClient : IAsyncDisposable {
-    private readonly NamedPipeClientStream _pipe;
-    private readonly StreamReader _reader;
-    private readonly StreamWriter _writer;
-    private readonly SemaphoreSlim _gate = new(1, 1);
-    private long _nextId;
-
-    public bool IsConnected => _pipe.IsConnected;
-
-    private DaemonClient(NamedPipeClientStream pipe) {
-        _pipe = pipe;
-        _reader = new StreamReader(pipe, Encoding.UTF8, false, 64 * 1024, leaveOpen: true);
-        _writer = new StreamWriter(pipe, new UTF8Encoding(false), 64 * 1024, leaveOpen: true) { AutoFlush = false };
-    }
-
-    public static async Task<DaemonClient> ConnectAsync(TimeSpan timeout, CancellationToken ct) {
-        var pipe = new NamedPipeClientStream(".", Paths.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+/// <summary>Calls the daemon, over a connection of its own for each call, so no answer can reach another call.</summary>
+internal static class DaemonClient {
+    /// <summary>Returns the text of the answer. Cancelling closes the connection, which ends the call in the daemon.</summary>
+    /// <exception cref="McpException">The call failed. Only this type's message reaches the MCP client.</exception>
+    public static async Task<string> CallAsync(string method, object? arguments, CancellationToken cancellationToken) {
         try {
-            await pipe.ConnectAsync((int)timeout.TotalMilliseconds, ct);
-        } catch {
-            pipe.Dispose();
-            throw;
-        }
-        return new DaemonClient(pipe);
-    }
-
-    public async Task<TResult> CallAsync<TResult>(string method, object? @params, CancellationToken ct) {
-        var id = Interlocked.Increment(ref _nextId);
-        var paramsElement = @params == null ? (JsonElement?)null
-            : JsonSerializer.SerializeToElement(@params, PipeJson.Options);
-        var req = new PipeRequest { Id = id, Method = method, Params = paramsElement };
-        var requestJson = JsonSerializer.Serialize(req, PipeJson.Options);
-
-        await _gate.WaitAsync(ct);
-        try {
-            await _writer.WriteLineAsync(requestJson);
-            await _writer.FlushAsync();
-            var line = await _reader.ReadLineAsync(ct);
-            if (line == null) throw new IOException("daemon closed pipe");
-            var resp = JsonSerializer.Deserialize<PipeResponse>(line, PipeJson.Options)
-                ?? throw new IOException("daemon returned empty response");
-            if (resp.Error != null)
-                throw new InvalidOperationException(resp.Error.Message + (resp.Error.Details != null ? $" ({resp.Error.Details})" : ""));
-            if (resp.Result == null) throw new IOException("daemon returned null result");
-            return resp.Result.Value.Deserialize<TResult>(PipeJson.Options)
-                ?? throw new IOException("daemon returned non-deserializable result");
-        } finally {
-            _gate.Release();
+            var element = arguments is null ? (JsonElement?)null : JsonSerializer.SerializeToElement(arguments, PipeJson.Options);
+            var response = await ExchangeAsync(new PipeRequest(method, element), cancellationToken);
+            return response.Text ?? throw new McpException(response.Error ?? "the daemon sent an empty answer");
+        } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) {
+            throw new McpException($"talking to the daemon failed: {ex.Message}; see the logs in {Paths.LogsDir}", ex);
         }
     }
 
-    public async ValueTask DisposeAsync() {
-        try { await _writer.FlushAsync(); } catch { /* ignore */ }
-        _reader.Dispose();
-        _writer.Dispose();
-        _pipe.Dispose();
-        _gate.Dispose();
+    private static async Task<PipeResponse> ExchangeAsync(PipeRequest request, CancellationToken cancellationToken) {
+        await using var pipe = await DaemonBootstrap.ConnectAsync(cancellationToken);
+        await pipe.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(request, PipeJson.Options) + '\n'), cancellationToken);
+        using var reader = new StreamReader(pipe, Encoding.UTF8, false, bufferSize: 64 * 1024, leaveOpen: true);
+        var line = await reader.ReadLineAsync(cancellationToken) ?? throw new IOException("it closed the connection without an answer");
+        return JsonSerializer.Deserialize<PipeResponse>(line, PipeJson.Options) ?? throw new JsonException("the answer is null");
     }
 }

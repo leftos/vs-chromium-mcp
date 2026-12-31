@@ -1,0 +1,43 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <RootNamespace>VsChromiumMcp.Tests</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <!-- CA1707: xUnit test names use underscores (Method_State_Expected). -->
+    <NoWarn>$(NoWarn);CA1707</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" Version="11.1.0" />
+    <PackageReference Include="xunit.v3" Version="4.0.4" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\VsChromiumMcp.Index\VsChromiumMcp.Index.csproj" />
+    <ProjectReference Include="..\..\src\VsChromiumMcp.Shared\VsChromiumMcp.Shared.csproj" />
+    <!-- Built for the end-to-end test, which starts their programs. -->
+    <ProjectReference Include="..\..\src\VsChromiumMcp\VsChromiumMcp.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\..\src\VsChromiumMcp.Daemon\VsChromiumMcp.Daemon.csproj" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The patched server, built by scripts/build-vendor.ps1. The alias keeps its protocol types apart from those of the index project. -->
+    <Reference Include="VsChromium.Server">
+      <HintPath>..\..\vendor-build\source\Binaries\Release\ServerBuild\win-x64\VsChromium.Server.dll</HintPath>
+      <Aliases>server</Aliases>
+    </Reference>
+    <!-- The server looks up its default configuration beside the program. -->
+    <None Include="..\..\vendor-build\publish\win-x64\Configuration\*" Link="Configuration\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

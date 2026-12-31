@@ -1,72 +1,86 @@
 #requires -Version 7
-# Builds the vendored vs-chromium binaries (Server.exe, Core.dll, NativeInterop.dll, Native.dll)
-# needed by VsChromiumMcp.Daemon. Idempotent.
+# Builds the VsChromium.Server.exe that VsChromiumMcp.Daemon runs. The submodule stays untouched: its commit is
+# exported to vendor-build/source, the patches in patches/vs-chromium are applied there in name order, and the
+# server is published from there to vendor-build/publish/win-x64. A marker beside the output records the commit
+# and the patches it was built from.
 #
 # Usage:
-#   ./scripts/build-vendor.ps1
-#
-# Patches Common.Build.settings to retarget v4.5 -> v4.7.1 (4.5 dev pack is no longer
-# redistributable; 4.7.1 is the highest installed targeting pack that doesn't pull in
-# System.Linq.Enumerable.ToHashSet, which collides with vs-chromium's own extension).
+#   ./scripts/build-vendor.ps1               # always builds
+#   ./scripts/build-vendor.ps1 -OnlyWhenStale # builds when the marker differs, or it or the exe is missing
+[CmdletBinding()]
+param(
+    [switch]$OnlyWhenStale
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $repoRoot   = Split-Path -Parent $PSScriptRoot
 $vendor     = Join-Path $repoRoot 'vendor\vs-chromium'
-$srcDir     = Join-Path $vendor 'src'
-$settings   = Join-Path $vendor 'Build\Common.Build.settings'
-$outDir     = Join-Path $vendor 'Binaries\Release'
+$patchDir   = Join-Path $repoRoot 'patches\vs-chromium'
+$buildDir   = Join-Path $repoRoot 'vendor-build'
+$sourceDir  = Join-Path $buildDir 'source'
+$publishDir = Join-Path $buildDir 'publish\win-x64'
+$serverExe  = Join-Path $publishDir 'VsChromium.Server.exe'
+$markerFile = Join-Path $buildDir 'built-from.txt'
 
-if (-not (Test-Path $vendor)) {
+function Get-PatchHash([System.IO.FileInfo[]]$patches) {
+    # Each file is hashed by itself, so that a line moved from one patch to the next one changes the result.
+    $list = $patches | ForEach-Object { "$($_.Name) $((Get-FileHash $_.FullName -Algorithm SHA256).Hash)" }
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes(($list -join "`n"))
+    [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($bytes))
+}
+
+function Export-Source([string]$commit) {
+    if (Test-Path $sourceDir) { Remove-Item $sourceDir -Recurse -Force }
+    $null = New-Item -ItemType Directory -Force $buildDir
+    $archive = Join-Path $buildDir 'source.zip'
+    # The settings of this machine must not change the line endings, which the patches have to match.
+    & git -c core.autocrlf=false -c core.attributesFile= -C $vendor archive --format=zip -o $archive $commit
+    if ($LASTEXITCODE -ne 0) { throw "exporting $commit of $vendor failed" }
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($archive, $sourceDir)
+    Remove-Item $archive
+}
+
+function Invoke-Patch([System.IO.FileInfo]$patch) {
+    # Without the ceiling, git would find this repository and use its line ending rules for the exported files.
+    $ceiling = $env:GIT_CEILING_DIRECTORIES
+    $env:GIT_CEILING_DIRECTORIES = $repoRoot.Replace('\', '/')
+    try {
+        & git -c core.autocrlf=false -c core.attributesFile= -C $sourceDir apply --whitespace=nowarn $patch.FullName
+        if ($LASTEXITCODE -ne 0) { throw "applying $($patch.Name) to $sourceDir failed" }
+    } finally {
+        $env:GIT_CEILING_DIRECTORIES = $ceiling
+    }
+}
+
+if (-not (Test-Path (Join-Path $vendor 'src\Server\Server.csproj'))) {
     throw "vendor submodule not initialized. Run: git submodule update --init"
 }
+$commit = & git -C $vendor rev-parse HEAD
+if ($LASTEXITCODE -ne 0) { throw "cannot read the commit of $vendor" }
+$patches = @(Get-ChildItem $patchDir -Filter '*.patch' -ErrorAction SilentlyContinue | Sort-Object Name)
+$marker = "commit $commit`npatches $(Get-PatchHash $patches)`n"
 
-# 1. Apply the v4.5 -> v4.7.1 retarget patch idempotently.
-$content = Get-Content $settings -Raw
-if ($content -match "'\`$\(TargetFrameworkVersion\)' == ''\`">v4\.5<") {
-    Write-Host "[build-vendor] retargeting default TargetFrameworkVersion v4.5 -> v4.7.1"
-    $patched = $content -replace "(<TargetFrameworkVersion Condition=`"'\`$\(TargetFrameworkVersion\)' == ''`">)v4\.5(</TargetFrameworkVersion>)", '$1v4.7.1$2'
-    Set-Content -Path $settings -Value $patched -Encoding UTF8
-} else {
-    Write-Host "[build-vendor] target framework already patched (or upstream has changed)"
+if ($OnlyWhenStale -and (Test-Path $serverExe) -and (Test-Path $markerFile) -and [System.IO.File]::ReadAllText($markerFile) -ceq $marker) {
+    Write-Host "[build-vendor] up to date: $commit with $($patches.Count) patches"
+    return
 }
 
-# 2. Locate MSBuild from VS installer.
-$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found; install Visual Studio 2022 or newer" }
-$msbuild = & $vswhere -latest -products '*' -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
-if (-not $msbuild) { throw "MSBuild not found; install the .NET desktop workload in VS" }
-Write-Host "[build-vendor] msbuild: $msbuild"
-
-# 3. NuGet restore (vs-chromium uses legacy packages.config).
-$nuget = (Get-Command nuget -ErrorAction SilentlyContinue)?.Source
-if (-not $nuget) { throw "nuget.exe not on PATH. Install via 'scoop install nuget'." }
-Write-Host "[build-vendor] restoring NuGet packages"
-& $nuget restore (Join-Path $srcDir 'vs-chromium.sln') | Out-Null
-
-# 4. Build the C# Server (pulls in Core + ServerNativeInterop).
-Write-Host "[build-vendor] building managed Server (Release, AnyCPU)"
-& $msbuild (Join-Path $srcDir 'vs-chromium.sln') /t:Server /p:Configuration=Release /p:Platform="Any CPU" /v:minimal /nologo
-if ($LASTEXITCODE -ne 0) { throw "managed Server build failed" }
-
-# 5. Build the C++ Native search engine (depends on bundled re2). v143 toolset works
-#    against vs-chromium's bundled re2 source.
-Write-Host "[build-vendor] building Native search engine (Release, x64, v143)"
-& $msbuild (Join-Path $srcDir 'Native\Native.vcxproj') /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143 /v:minimal /nologo
-if ($LASTEXITCODE -ne 0) { throw "Native build failed" }
-
-# 6. Confirm critical outputs.
-$required = @(
-    'VsChromium.Server.exe',
-    'VsChromium.Core.dll',
-    'VsChromium.Server.NativeInterop.dll',
-    'VsChromium.Native.dll',
-    'NLog.dll',
-    'protobuf-net.dll'
-)
-foreach ($f in $required) {
-    $path = Join-Path $outDir $f
-    if (-not (Test-Path $path)) { throw "missing build output: $path" }
+if (Test-Path $markerFile) { Remove-Item $markerFile }
+Write-Host "[build-vendor] exporting $commit"
+Export-Source $commit
+foreach ($patch in $patches) {
+    Write-Host "[build-vendor] applying $($patch.Name)"
+    Invoke-Patch $patch
 }
-Write-Host "[build-vendor] OK. Binaries at $outDir"
+
+Write-Host "[build-vendor] publishing the server (Release, win-x64)"
+if (Test-Path $publishDir) { Remove-Item $publishDir -Recurse -Force }
+$project = Join-Path $sourceDir 'src\Server\Server.csproj'
+& dotnet publish $project -c Release -r win-x64 "-p:PublishDir=$($publishDir.Replace('\', '/'))/"
+if ($LASTEXITCODE -ne 0) { throw "server publish failed" }
+if (-not (Test-Path $serverExe)) { throw "missing build output: $serverExe" }
+
+[System.IO.File]::WriteAllText($markerFile, $marker)
+Write-Host "[build-vendor] OK. $serverExe from $commit with $($patches.Count) patches"
