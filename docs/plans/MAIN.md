@@ -4,20 +4,15 @@
 
 ## Build scripts
 
-- [ ] VSCM-3 Verify build-vendor.ps1 runs cleanly from a fresh checkout
 - [ ] VSCM-4 CI build on windows-latest that runs scripts/build.ps1
 
 ## Daemon and MCP tools
 
 - [ ] VSCM-5 Spawn the daemon without `cmd /c start /b`
-- [ ] VSCM-6 search_text says the engine is still warming instead of 0 hits
-- [ ] VSCM-7 Add file_filter to vs_chromium_search_files
-- [ ] VSCM-8 Test harness for the daemon's pipe surface
-- [ ] VSCM-9 Test indexing more than one directory at a time
 
 ## Backlog
 
-- [ ] VSCM-10 Daemon hardening: respawn Server.exe on disconnect, idle shutdown
 - [ ] VSCM-11 Linux/macOS support through a cross-platform indexer
 - [ ] VSCM-12 Optional local telemetry: query count and search latency
 - [ ] VSCM-13 Add docs/README.md and docs/ARCHITECTURE.md
+- [ ] VSCM-15 Close the small gaps left by the 0.10.1 port
